@@ -23,6 +23,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   const tplTokens = document.getElementById('tplTokens');
   const nameHint = document.getElementById('nameHint');
   const settingSaveAs = document.getElementById('settingSaveAs');
+  const settingQualityPreference = document.getElementById('settingQualityPreference');
+  const qualityHint = document.getElementById('qualityHint');
+  const footVer = document.getElementById('footVer');
 
   let currentTrackData = null;
 
@@ -32,7 +35,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     toasts: true,
     filenamePattern: 'artist-title',
     filenameTemplate: '{artist} — {title}',
-    saveAs: false
+    saveAs: false,
+    qualityPreference: 'best'
   };
 
   const getSettings = async () => {
@@ -60,7 +64,23 @@ document.addEventListener('DOMContentLoaded', async () => {
   settingFilenamePattern.value = currentSettings.filenamePattern;
   settingFilenameCustom.value = currentSettings.filenameTemplate || defaultSettings.filenameTemplate;
   settingSaveAs.checked = currentSettings.saveAs;
+  settingQualityPreference.value = ['best', 'mp3', 'small'].includes(currentSettings.qualityPreference)
+    ? currentSettings.qualityPreference : 'best';
   syncTemplateVisibility();
+  syncQualityHint();
+
+  try {
+    footVer.textContent = 'v' + chrome.runtime.getManifest().version;
+  } catch (_) {}
+
+  function syncQualityHint() {
+    const hints = {
+      best: 'FLAC, если доступен, иначе MP3 320',
+      mp3: 'всегда MP3 320 (файлы компактнее FLAC)',
+      small: 'AAC — минимальный размер файла'
+    };
+    qualityHint.textContent = hints[settingQualityPreference.value] || hints.best;
+  }
 
   function syncTemplateVisibility() {
     const isCustom = settingFilenamePattern.value === 'custom';
@@ -76,7 +96,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       toasts: settingToasts.checked,
       filenamePattern: settingFilenamePattern.value,
       filenameTemplate: settingFilenameCustom.value.trim() || defaultSettings.filenameTemplate,
-      saveAs: settingSaveAs.checked
+      saveAs: settingSaveAs.checked,
+      qualityPreference: settingQualityPreference.value
     };
     await saveSettings(updated);
     // Разослать обновление открытым вкладкам
@@ -88,6 +109,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   settingEmbedTags.addEventListener('change', onSettingChange);
   settingToasts.addEventListener('change', onSettingChange);
+  settingQualityPreference.addEventListener('change', () => { syncQualityHint(); onSettingChange(); });
   settingFilenamePattern.addEventListener('change', () => { syncTemplateVisibility(); onSettingChange(); });
   settingFilenameCustom.addEventListener('change', onSettingChange);
   settingSaveAs.addEventListener('change', onSettingChange);
@@ -124,7 +146,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       chrome.tabs.sendMessage(targetTab.id, { action: 'get_current_track' }, (response) => {
         if (chrome.runtime.lastError || !response || !response.track) {
           trackTitle.textContent = "Нет активного трека";
-          trackArtist.textContent = "запустите воспроизведение";
+          trackArtist.textContent = "включите трек в плеере";
           downloadCurrentBtn.disabled = true;
           setVu(null);
           return;

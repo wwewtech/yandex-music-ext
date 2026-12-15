@@ -13,16 +13,27 @@ const SALT = 'XGRlBW9FXlekgbPrRHuSiA';
 JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
 console.log('[OK] manifest.json is valid JSON');
 
-function pickBestStream(items, preferMp3 = true) {
+function pickBestStream(items, preference = 'best') {
     if (!Array.isArray(items) || !items.length) return null;
     const norm = (v) => String(v || '').toLowerCase();
-    if (preferMp3) {
+    const byBitrateDesc = (a, b) => (b.bitrateInKbps || b.bitrate || 0) - (a.bitrateInKbps || a.bitrate || 0);
+    if (preference === 'small') {
+        const aac = items.filter(i => norm(i.codec).includes('aac'));
+        if (aac.length) return [...aac].sort(byBitrateDesc)[0];
+        return [...items].sort((a, b) => (a.bitrateInKbps || a.bitrate || 0) - (b.bitrateInKbps || b.bitrate || 0))[0];
+    }
+    if (preference === 'mp3') {
         const mp3_320 = items.find(i => norm(i.codec) === 'mp3' && (i.bitrateInKbps === 320 || i.bitrate === 320));
         if (mp3_320) return mp3_320;
         const anyMp3 = items.find(i => norm(i.codec) === 'mp3');
         if (anyMp3) return anyMp3;
     }
-    return items.sort((a, b) => (b.bitrateInKbps || b.bitrate || 0) - (a.bitrateInKbps || a.bitrate || 0))[0];
+    const rank = (i) => {
+        const c = norm(i.codec);
+        const base = c === 'flac' ? 5000 : c.includes('flac') ? 4000 : c.includes('mp3') ? 3000 : c.includes('he-aac') ? 1000 : 2000;
+        return base + Math.min(Number(i.bitrate || i.bitrateInKbps || 0), 2000) / 10;
+    };
+    return [...items].sort((a, b) => rank(b) - rank(a))[0];
 }
 
 (async () => {
@@ -56,7 +67,7 @@ function pickBestStream(items, preferMp3 = true) {
     // --- 3. get-mp3 URL building (same as buildGetMp3Url).
     // Без сессии элементов нет — тогда подпись собираем на синтетическом
     // download-info, чтобы проверить сам алгоритм.
-    const pick = pickBestStream(items, true) || {
+    const pick = pickBestStream(items, 'mp3') || {
         codec: 'mp3', bitrateInKbps: 128,
         downloadInfoUrl: 'https://example.invalid/download-info'
     };
@@ -84,6 +95,27 @@ function pickBestStream(items, preferMp3 = true) {
         const approxSec = Math.round((buf.length * 8) / ((pick.bitrateInKbps || 128) * 1000));
         console.log(`[OK] get-mp3 URL built and fetched: HTTP ${audioRes.status}, ${buf.length} bytes, ~${approxSec}s (preview expected ~30s)`);
     }
+
+    // --- 4. v1.6.1: скачивание не дёргает плеер ---------------------------
+    // content.js больше не содержит «прогревов» воспроизведения: ни кликов
+    // по Play, ни смены качества через UI плеера. Качество выбирает фон.
+    const contentSrc = fs.readFileSync('content.js', 'utf8');
+    for (const banned of ['autoWarmupTrack', 'upgradeQualityViaPlayer', 'setPlayerQuality', 'forceWarmup']) {
+        if (contentSrc.includes(banned)) {
+            console.error(`[FAIL] content.js всё ещё содержит ${banned} — скачивание может запускать воспроизведение`);
+            process.exit(1);
+        }
+    }
+    console.log('[OK] content.js: no playback warmup (autoWarmup/upgradeQualityViaPlayer/setPlayerQuality removed)');
+
+    const bgSrc = fs.readFileSync('background.js', 'utf8');
+    for (const required of ['normalizeQualityPreference', 'infoMeetsPreference', 'get-file-info-lossless-session-web']) {
+        if (!bgSrc.includes(required)) {
+            console.error(`[FAIL] background.js не содержит ${required}`);
+            process.exit(1);
+        }
+    }
+    console.log('[OK] background.js: quality preference + session lossless strategies present');
 
     console.log('ALL CHECKS DONE');
 })().catch(e => { console.error('FAIL:', e); process.exit(1); });

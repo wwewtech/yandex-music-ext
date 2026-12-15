@@ -137,12 +137,26 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Setup Chrome
+      # Обычный (branded) Chrome с 142-й версии не поддерживает --load-extension:
+      # флаг удалён полностью, и расширение в тестах просто не загружается.
+      # Chrome for Testing — официальная автоматизационная сборка, флаг сохранён.
+      - name: Setup Chrome for Testing
         id: setup-chrome
-        uses: browser-actions/setup-chrome@v2
+        run: |
+          set -euo pipefail
+          META="$(curl --fail --silent --show-error https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json)"
+          URL="$(echo "$META" | jq -r '.channels.Stable.downloads.chrome[] | select(.platform == "linux64") | .url')"
+          VERSION="$(echo "$META" | jq -r '.channels.Stable.version')"
+          echo "Chrome for Testing $VERSION: $URL"
+          mkdir -p "$RUNNER_TEMP/chrome-for-testing"
+          curl --fail --silent --show-error -o "$RUNNER_TEMP/cft.zip" "$URL"
+          unzip -q "$RUNNER_TEMP/cft.zip" -d "$RUNNER_TEMP/chrome-for-testing"
+          echo "chrome-path=$RUNNER_TEMP/chrome-for-testing/chrome-linux64/chrome" >> "$GITHUB_OUTPUT"
 
       - name: Install xvfb
-        run: sudo apt-get update && sudo apt-get install -y xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 || true
 
       - name: Run Surface Tests
         shell: bash
@@ -154,7 +168,7 @@ jobs:
 
           CHROME="${{ steps.setup-chrome.outputs.chrome-path }}"
           if [ -z "$CHROME" ] || [ ! -x "$CHROME" ]; then
-            echo "Chrome executable was not provided by setup-chrome" >&2
+            echo "Chrome executable was not provided by Setup Chrome for Testing" >&2
             exit 1
           fi
 
@@ -199,7 +213,7 @@ jobs:
             --v=2 \
             --disable-component-extensions-with-background-pages \
             --disable-background-networking \
-            --disable-features=Translate \
+            --disable-features=Translate,DisableLoadExtensionCommandLineSwitch \
             --disable-background-timer-throttling \
             --disable-renderer-backgrounding \
             --disable-backgrounding-occluded-windows \

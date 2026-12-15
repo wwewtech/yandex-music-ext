@@ -107,6 +107,52 @@ function assert(cond, msg) {
     assert(detect('0x00,0x00,0x00,0x20,0x66,0x74,0x79,0x70,' + pad) === 'm4a', 'detectContainer: ftyp -> m4a');
     assert(detect('0x66,0x4c,0x61,0x43,' + pad) === 'flac', 'detectContainer: fLaC -> flac');
 
+    // ---- test 3b: качество выбирается настройкой, а не плеером (v1.6.1) --
+    const pickItems = [
+        { codec: 'mp3', bitrateInKbps: 320 },
+        { codec: 'flac', bitrateInKbps: 1100 },
+        { codec: 'aac', bitrateInKbps: 256 }
+    ];
+    const pickCodec = (pref) => vm.runInContext(
+        `pickBestStream(${JSON.stringify(pickItems)}, '${pref}').codec`, ctx);
+    assert(pickCodec('best') === 'flac', "pickBestStream 'best' prefers FLAC over MP3 320");
+    assert(pickCodec('mp3') === 'mp3', "pickBestStream 'mp3' prefers MP3 320 over FLAC");
+    assert(pickCodec('small') === 'aac', "pickBestStream 'small' prefers AAC");
+    assert(vm.runInContext(`normalizeQualityPreference('lossless')`, ctx) === 'best',
+        'normalizeQualityPreference falls back to best on unknown value');
+    assert(vm.runInContext(`infoMeetsPreference({codec:'flac'}, 'best')`, ctx) === true,
+        "infoMeetsPreference: FLAC meets 'best'");
+    assert(vm.runInContext(`infoMeetsPreference({codec:'mp3', bitrate:320}, 'best')`, ctx) === false,
+        "infoMeetsPreference: MP3 does not meet 'best' ( FLAC chase continues )");
+
+    // download-info целиком на моке сети: подбор кодека по настройке без плеера.
+    const realFetchBeforeMock = sandbox.fetch;
+    sandbox.fetch = (url) => {
+        const u = String(url);
+        if (u.includes('/tracks/999/download-info')) {
+            return Promise.resolve(new Response(JSON.stringify({
+                result: [
+                    { codec: 'mp3', bitrateInKbps: 320, preview: false, downloadInfoUrl: 'https://example.invalid/info?kind=mp3' },
+                    { codec: 'flac', bitrateInKbps: 1100, preview: false, downloadInfoUrl: 'https://example.invalid/info?kind=flac' },
+                    { codec: 'aac', bitrateInKbps: 256, preview: false, downloadInfoUrl: 'https://example.invalid/info?kind=aac' }
+                ]
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        }
+        if (u.includes('example.invalid/info')) {
+            return Promise.resolve(new Response(JSON.stringify({
+                host: 'storage.example', path: '/track/file.bin', ts: '1700000000', s: 'sig'
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        }
+        return realFetchBeforeMock(url);
+    };
+    for (const [pref, expected] of [['best', 'flac'], ['mp3', 'mp3'], ['small', 'aac']]) {
+        const info = await vm.runInContext(
+            `resolveViaDownloadInfoAuthedSingle('999', 'unit-token', '.net', '${pref}')`, ctx);
+        assert(info && info.codec === expected && info.url.includes('/get-mp3/'),
+            `download-info with preference '${pref}' resolves codec ${expected} (got ${info && info.codec})`);
+    }
+    sandbox.fetch = realFetchBeforeMock;
+
     // ---- test 4: real network path — anonymous request must be blocked
     //      by preview protection, NOT silently downloaded as 30s file.
     //      ALSO: preview-only must NOT abort the chain — get-file-info

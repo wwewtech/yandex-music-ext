@@ -28,7 +28,8 @@ chrome.runtime.onInstalled.addListener((details) => {
             embedTags: true,
             toasts: true,
             filenamePattern: 'artist-title',
-            saveAs: false
+            saveAs: false,
+            qualityPreference: 'best'
         });
     }
     // При любой установке/обновлении запланировать периодическую проверку обновлений.
@@ -487,18 +488,75 @@ function buildGetMp3Url(xmlOrJson) {
     return `https://${host}/get-mp3/${sign}/${ts}${path}`;
 }
 
-function pickBestStream(items, preferMp3 = true) {
-    if (!Array.isArray(items) || !items.length) return null;
-    const norm = (v) => String(v || '').toLowerCase();
+/* ---- Выбор качества ------------------------------------------------------
+   Настройка пользователя (popup → content → сюда):
+     'best'  — максимум: FLAC, если отдаётся, иначе MP3 320;
+     'mp3'   — MP3 320 (файлы заметно компактнее FLAC);
+     'small' — компактный AAC.
+   Выбор делается только API-стратегиями: никаких кликов по плееру и
+   «прогревов» воспроизведения ради качества больше нет. */
+const QUALITY_PREFERENCES = ['best', 'mp3', 'small'];
 
-    if (preferMp3) {
+function normalizeQualityPreference(pref) {
+    return QUALITY_PREFERENCES.includes(pref) ? pref : 'best';
+}
+
+/** Оценка качества варианта: чем выше, тем лучше (для best/mp3). */
+function streamRank(info) {
+    if (!info) return -1;
+    const codec = String(info.codec || '').toLowerCase();
+    let base;
+    if (codec === 'flac') base = 5000;
+    else if (codec.includes('flac')) base = 4000;
+    else if (codec.includes('mp3')) base = 3000;
+    else if (codec.includes('he-aac')) base = 1000;
+    else base = 2000; // aac / aac-mp4
+    return base + Math.min(Number(info.bitrate || info.bitrateInKbps || 0), 2000) / 10;
+}
+
+/** Оценка варианта с учётом предпочтения ('small' ценит AAC выше MP3/FLAC). */
+function preferenceScore(info, pref) {
+    if (!info) return -1;
+    if (pref !== 'small') return streamRank(info);
+    const codec = String(info.codec || '').toLowerCase();
+    let base;
+    if (codec.includes('aac')) base = 3000;
+    else if (codec.includes('mp3')) base = 2000;
+    else if (codec.includes('flac')) base = 1000;
+    else base = 500;
+    return base + Math.min(Number(info.bitrate || info.bitrateInKbps || 0), 2000) / 10;
+}
+
+/** Достигнут ли вариант именно того, что выбрал пользователь. */
+function infoMeetsPreference(info, pref) {
+    if (!info) return false;
+    const codec = String(info.codec || '').toLowerCase();
+    if (pref === 'mp3') return codec.includes('mp3');
+    if (pref === 'small') return codec.includes('aac');
+    return codec.includes('flac'); // 'best'
+}
+
+function pickBestStream(items, preference = 'best') {
+    if (!Array.isArray(items) || !items.length) return null;
+    const pref = normalizeQualityPreference(preference);
+    const norm = (v) => String(v || '').toLowerCase();
+    const byBitrateDesc = (a, b) => (b.bitrateInKbps || b.bitrate || 0) - (a.bitrateInKbps || a.bitrate || 0);
+
+    if (pref === 'small') {
+        const aac = items.filter(i => norm(i.codec).includes('aac'));
+        if (aac.length) return [...aac].sort(byBitrateDesc)[0];
+        return [...items].sort((a, b) => (a.bitrateInKbps || a.bitrate || 0) - (b.bitrateInKbps || b.bitrate || 0))[0];
+    }
+
+    if (pref === 'mp3') {
         const mp3_320 = items.find(i => norm(i.codec) === 'mp3' && (i.bitrateInKbps === 320 || i.bitrate === 320));
         if (mp3_320) return mp3_320;
         const anyMp3 = items.find(i => norm(i.codec) === 'mp3');
         if (anyMp3) return anyMp3;
     }
 
-    return items.sort((a, b) => (b.bitrateInKbps || b.bitrate || 0) - (a.bitrateInKbps || a.bitrate || 0))[0];
+    // 'best' (и запасной путь для 'mp3'): сначала по рангу кодека, затем битрейт.
+    return [...items].sort((a, b) => preferenceScore(b, pref) - preferenceScore(a, pref))[0];
 }
 
 async function resolveViaGetFileInfoVariant(trackId, quality, token, variant) {
@@ -534,14 +592,14 @@ async function resolveViaGetFileInfo(trackId, quality, token) {
  * перехвачен) — отдаёт ПОЛНЫЙ трек (не preview) в виде чистого MP3 без шифрования.
  * Одна конечная точка (хост .net или .ru).
  */
-async function resolveViaDownloadInfoAuthedSingle(trackId, token, hostSuffix) {
+async function resolveViaDownloadInfoAuthedSingle(trackId, token, hostSuffix, preference = 'best') {
     const endpoint = `https://api.music.yandex${hostSuffix}/tracks/${encodeURIComponent(trackId)}/download-info`;
     const payload = await fetchJson(endpoint, true, authedHeaders(token));
     const items = Array.isArray(payload) ? payload : (payload.result || []);
 
     const fullItems = items.filter((i) => i && i.preview !== true);
     const targetItems = fullItems.length ? fullItems : items;
-    const pick = pickBestStream(targetItems, true);
+    const pick = pickBestStream(targetItems, preference);
     if (!pick?.downloadInfoUrl) return null;
 
     const sep = pick.downloadInfoUrl.includes('?') ? '&' : '?';
@@ -570,11 +628,11 @@ async function resolveViaDownloadInfoAuthedSingle(trackId, token, hostSuffix) {
  * V1 download-info с перебором хостов. Возвращает {info, previewOnly} для
  * обратной совместимости.
  */
-async function resolveViaDownloadInfoAuthed(trackId, token) {
+async function resolveViaDownloadInfoAuthed(trackId, token, preference = 'best') {
     let previewOnly = false;
     for (const suffix of ['.net', '.ru']) {
         try {
-            const info = await resolveViaDownloadInfoAuthedSingle(trackId, token, suffix);
+            const info = await resolveViaDownloadInfoAuthedSingle(trackId, token, suffix, preference);
             if (info) {
                 if (info.preview) previewOnly = true;
                 return { info, previewOnly };
@@ -619,10 +677,17 @@ async function downloadProcessedAudio(opts) {
 /**
  * Упорядоченная цепочка из 10+ стратегий получения ссылки на аудио.
  * Каждая попытка фиксируется как {strategy, url, error, ok}.
- * Возвращает {info, attempts} при первой успехе, иначе бросает ошибку
- * с полным перечнем попыток.
+ *
+ * Логика выбора (v1.6.1): вариант, совпадающий с настройкой качества
+ * пользователя, принимается сразу. Подошедший, но не целевой вариант
+ * (например MP3 при настройке «Максимум») остаётся запасным, и цепочка
+ * доискивает целевой вариант только профильными стратегиями
+ * (lossless/hq для best/mp3, nq для small), а не всеми подряд. FLAC
+ * добывается API-вызовами get-file-info?quality=lossless — плеер для
+ * качества больше не нужен и не дёргается.
  */
-async function resolveTrackDownloadStrategies(trackId, signedUrl, token, sessionOauthToken) {
+async function resolveTrackDownloadStrategies(trackId, signedUrl, token, sessionOauthToken, qualityPreference = 'best') {
+    const preference = normalizeQualityPreference(qualityPreference);
     const attempts = [];
 
     const tryStrategy = async (name, url, fn) => {
@@ -641,37 +706,79 @@ async function resolveTrackDownloadStrategies(trackId, signedUrl, token, session
         }
     };
 
+    const sameToken = !token || !sessionOauthToken || token === sessionOauthToken;
+
     const strategies = [
         // 0. OAuth-токен из cookie-сессии: работает на публичных страницах и не
         // требует запущенного воспроизведения. Первой — именно из-за этого.
-        { name: 'session-token-download-info', url: `https://api.music.yandex.net/tracks/${trackId}/download-info`, run: () => resolveViaDownloadInfoAuthedSingle(trackId, sessionOauthToken, '.net') },
+        { name: 'session-token-download-info', url: `https://api.music.yandex.net/tracks/${trackId}/download-info`, run: () => resolveViaDownloadInfoAuthedSingle(trackId, sessionOauthToken, '.net', preference) },
         // 1. Подписанный URL, перехваченный из реального трафика страницы.
         { name: 'signed-page-url', url: signedUrl || null, run: () => signedUrl ? resolveViaSignedUrl(signedUrl) : Promise.reject(new Error('нет подписанного URL')) },
         // 2. V1 download-info на .net (авторизация через cookie сессии).
-        { name: 'download-info-dot-net', url: `https://api.music.yandex.net/tracks/${trackId}/download-info`, run: () => resolveViaDownloadInfoAuthedSingle(trackId, token, '.net') },
+        //    Пропускается, когда токен тот же, что у стратегии 0 (дубль).
+        ...(sameToken ? [] : [
+            { name: 'download-info-dot-net', url: `https://api.music.yandex.net/tracks/${trackId}/download-info`, run: () => resolveViaDownloadInfoAuthedSingle(trackId, token, '.net', preference) }
+        ]),
         // 3. V1 download-info на .ru (альтернативный хост).
-        { name: 'download-info-dot-ru', url: `https://api.music.yandex.ru/tracks/${trackId}/download-info`, run: () => resolveViaDownloadInfoAuthedSingle(trackId, token, '.ru') },
-        // 4-6. get-file-info nq/hq/lossless — вариант sign 'web'.
+        { name: 'download-info-dot-ru', url: `https://api.music.yandex.ru/tracks/${trackId}/download-info`, run: () => resolveViaDownloadInfoAuthedSingle(trackId, token, '.ru', preference) },
+        // Lossless через get-file-info токеном из cookie-сессии — главный путь
+        // к FLAC без плеера. Отдельные варианты нужны, когда токен сессии
+        // отличается от перехваченного токена страницы.
+        ...(sameToken ? [] : [
+            { name: 'get-file-info-lossless-session-web', url: `https://api.music.yandex.ru/get-file-info?quality=lossless`, run: () => resolveViaGetFileInfoVariant(trackId, 'lossless', sessionOauthToken, 'web') },
+            { name: 'get-file-info-lossless-session-marshal', url: `https://api.music.yandex.ru/get-file-info?quality=lossless`, run: () => resolveViaGetFileInfoVariant(trackId, 'lossless', sessionOauthToken, 'marshal') },
+            { name: 'get-file-info-hq-session-web', url: `https://api.music.yandex.ru/get-file-info?quality=hq`, run: () => resolveViaGetFileInfoVariant(trackId, 'hq', sessionOauthToken, 'web') }
+        ]),
+        // get-file-info nq/hq/lossless — вариант sign 'web'.
         { name: 'get-file-info-nq-web', url: `https://api.music.yandex.ru/get-file-info?quality=nq`, run: () => resolveViaGetFileInfoVariant(trackId, 'nq', token, 'web') },
         { name: 'get-file-info-hq-web', url: `https://api.music.yandex.ru/get-file-info?quality=hq`, run: () => resolveViaGetFileInfoVariant(trackId, 'hq', token, 'web') },
         { name: 'get-file-info-lossless-web', url: `https://api.music.yandex.ru/get-file-info?quality=lossless`, run: () => resolveViaGetFileInfoVariant(trackId, 'lossless', token, 'web') },
-        // 7-9. get-file-info nq/hq/lossless — вариант sign 'marshal'.
+        // get-file-info nq/hq/lossless — вариант sign 'marshal'.
         { name: 'get-file-info-nq-marshal', url: `https://api.music.yandex.ru/get-file-info?quality=nq`, run: () => resolveViaGetFileInfoVariant(trackId, 'nq', token, 'marshal') },
         { name: 'get-file-info-hq-marshal', url: `https://api.music.yandex.ru/get-file-info?quality=hq`, run: () => resolveViaGetFileInfoVariant(trackId, 'hq', token, 'marshal') },
         { name: 'get-file-info-lossless-marshal', url: `https://api.music.yandex.ru/get-file-info?quality=lossless`, run: () => resolveViaGetFileInfoVariant(trackId, 'lossless', token, 'marshal') },
-        // 10. get-file-info nq — вариант sign 'web-alt' (альтернативная схема подписи).
+        // get-file-info nq — вариант sign 'web-alt' (альтернативная схема подписи).
         { name: 'get-file-info-nq-web-alt', url: `https://api.music.yandex.ru/get-file-info?quality=nq`, run: () => resolveViaGetFileInfoVariant(trackId, 'nq', token, 'web-alt') }
     ];
 
+    const logAttempts = () => {
+        try {
+            console.log('[ym-ext] resolve_track_download attempts:', JSON.stringify(attempts));
+        } catch (_) {}
+    };
+
+    let fallbackInfo = null;   // полный трек, но не целевой кодек
+    let previewInfo = null;    // последнее средство (контент отрежет по длительности)
+
     for (const s of strategies) {
+        // Запасной вариант уже есть — доискиваем целевой только профильными
+        // стратегиями, чтобы не гонять всю цепочку зря.
+        if (fallbackInfo) {
+            const profiled = preference === 'small' ? /nq/.test(s.name) : /lossless|hq/.test(s.name);
+            if (!profiled) continue;
+        }
+
         const info = await tryStrategy(s.name, s.url, s.run);
-        if (info) {
-            // ЛогAttempts в консоль service worker для отладки.
-            try {
-                console.log('[ym-ext] resolve_track_download attempts:', JSON.stringify(attempts));
-            } catch (_) {}
+        if (!info) continue;
+
+        if (info.preview === true) {
+            if (!previewInfo) previewInfo = info;
+            continue;
+        }
+
+        if (infoMeetsPreference(info, preference)) {
+            logAttempts();
             return { info, attempts };
         }
+
+        if (!fallbackInfo || preferenceScore(info, preference) > preferenceScore(fallbackInfo, preference)) {
+            fallbackInfo = info;
+        }
+    }
+
+    if (fallbackInfo || previewInfo) {
+        logAttempts();
+        return { info: fallbackInfo || previewInfo, attempts };
     }
 
     // Не удалось ни одной стратегией — формируем ошибку.
@@ -691,7 +798,7 @@ async function resolveTrackDownloadStrategies(trackId, signedUrl, token, session
     if (authBlocked) {
         throw new Error('Не удалось получить ссылку на трек: доступ запрещён (403). '
             + 'Трек доступен только как 30-секундное превью либо нужна подписка Плюс. '
-            + 'Убедитесь, что вы залогинены на music.yandex.ru, запустите воспроизведение и попробуйте снова.');
+            + 'Убедитесь, что вы залогинены на music.yandex.ru и у аккаунта есть Плюс.');
     }
 
     const dump = failed.map(a => `${a.strategy}: ${a.error}`).join('; ');
@@ -761,8 +868,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             // getToken() сам сначала берёт OAuth-токен из cookie-сессии, что
             // даёт полный трек без воспроизведения.
             const token = await getToken(request);
+            const qualityPreference = normalizeQualityPreference(request.qualityPreference);
 
-            const { info, attempts } = await resolveTrackDownloadStrategies(trackId, signedUrl, token, token);
+            const { info, attempts } = await resolveTrackDownloadStrategies(trackId, signedUrl, token, token, qualityPreference);
             if (!info) await dropSessionToken(); // возможно, токен протух
             sendResponse({ info, attempts });
         })()

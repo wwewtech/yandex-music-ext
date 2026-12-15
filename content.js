@@ -106,7 +106,8 @@ let appSettings = {
     toasts: true,
     filenamePattern: 'artist-title',
     filenameTemplate: '{artist} — {title}',
-    saveAs: false
+    saveAs: false,
+    qualityPreference: 'best'
 };
 
 // Load saved settings
@@ -268,45 +269,39 @@ function sendBackgroundMessage(payload) {
 async function resolveTrackDownload(trackId, albumId, options = {}) {
     const tid = String(trackId);
     const onAttempt = options.onAttempt || (() => {});
+    const preference = options.qualityPreference || appSettings.qualityPreference || 'best';
 
+    // Перехваченный из трафика плеера вариант берём только если он совпадает
+    // с настройкой качества: кэш в AAC не должен подменять FLAC/MP3 320.
+    // Воспроизведение при этом нигде не запускается (v1.6.1).
     const cached = getCachedFileInfo(tid);
-    if (cached && cached.url) {
+    if (cached && cached.url && infoMeetsPreference(cached, preference)) {
         return { info: cached, attempts: [] };
-    }
-
-    if (options.forceWarmup) {
-        await autoWarmupTrack(trackId, albumId);
-        const warmed = getCachedFileInfo(tid);
-        if (warmed && warmed.url) return { info: warmed, attempts: [] };
     }
 
     const signedUrl = findSignedGetFileInfoUrl(tid);
     const token = await getYmToken();
 
-    try {
-        const response = await sendBackgroundMessage({
-            action: 'resolve_track_download',
-            trackId: String(trackId),
-            signedUrl,
-            token
-        });
-        const info = response && response.info ? response.info : null;
-        const attempts = Array.isArray(response && response.attempts) ? response.attempts : [];
-        attempts.forEach((a) => onAttempt(a));
-        if (info && info.url) return { info, attempts };
-    } catch (e) {
-        if (!options.allowRetry) throw e;
-    }
-
-    if (!options.forceWarmup) {
-        await autoWarmupTrack(trackId, albumId);
-        return resolveTrackDownload(trackId, albumId, { forceWarmup: false, allowRetry: false });
-    }
+    const response = await sendBackgroundMessage({
+        action: 'resolve_track_download',
+        trackId: String(trackId),
+        signedUrl,
+        token,
+        qualityPreference: preference
+    });
+    const info = response && response.info ? response.info : null;
+    const attempts = Array.isArray(response && response.attempts) ? response.attempts : [];
+    attempts.forEach((a) => onAttempt(a));
+    if (info && info.url) return { info, attempts };
 
     throw new Error('Не удалось получить ссылку на трек. Проверьте авторизацию на music.yandex.ru');
 }
 
-/* ---- Управление качеством плеера (для получения FLAC/320) ---------------- */
+/* ---- Качество: только ранжирование, без управления плеером --------------
+   Выбор FLAC/MP3/AAC целиком делает фоновый воркер по настройке
+   qualityPreference. Никаких кликов по кнопкам воспроизведения или
+   «Настройки звука» ради качества здесь нет и быть не должно (v1.6.1):
+   скачивание не запускает и не останавливает музыку пользователя. */
 
 // Оценка качества: чем выше, тем лучше. Lossless ценнее всего.
 function qualityRank(info) {
@@ -330,99 +325,13 @@ function isLosslessInfo(info) {
     return codec.includes('flac');
 }
 
-async function setPlayerQuality(preferExcellent) {
-    try {
-        const btn = Array.from(document.querySelectorAll('button'))
-            .find(b => b.getAttribute('aria-label') === 'Настройки звука');
-        if (!btn) return false;
-        btn.click();
-        await new Promise(r => setTimeout(r, 900));
-
-        const options = Array.from(document.querySelectorAll('[role="option"]'));
-        if (!options.length) { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); return false; }
-
-        const target = preferExcellent
-            ? options.find(el => /Превосходное/.test(el.textContent))
-            : options.find(el => /Оптимальное/.test(el.textContent));
-        if (target) target.click();
-        await new Promise(r => setTimeout(r, 400));
-        return true;
-    } catch (_) {
-        return false;
-    }
-}
-
-/**
- * Если перехваченный вариант низкого качества — временно включает «Превосходное»
- * в плеере, прогревает трек (плеер сам запрашивает get-file-info с hq/lossless),
- * и возвращает лучший вариант из кэша. Настройку пользователя возвращает обратно.
- */
-async function upgradeQualityViaPlayer(trackId, albumId) {
-    const current = getCachedFileInfo(trackId);
-    if (current && isHighQualityInfo(current)) return current;
-
-    const switched = await setPlayerQuality(true);
-    if (!switched) return current;
-
-    try {
-        // force=true: трек мог уже быть «прогрет» в низком качестве —
-        // после смены качества нужно запустить его заново
-        await autoWarmupTrack(trackId, albumId, true);
-    } finally {
-        // возвращаем прежнюю настройку качества
-        setTimeout(() => { setPlayerQuality(false); }, 500);
-    }
-
-    const upgraded = getCachedFileInfo(trackId);
-    return (upgraded && isHighQualityInfo(upgraded)) ? upgraded : (upgraded || current);
-}
-
-async function autoWarmupTrack(trackId, albumId, force = false) {
-    const tid = String(trackId);
-    const aid = albumId ? String(albumId) : null;
-
-    if (!force) {
-        const beforeUrl = findSignedGetFileInfoUrl(tid);
-        if (beforeUrl) return true;
-    }
-
-    let toggledPlayback = false;
-    try {
-        const linkSelector = aid
-            ? `a[href*="/album/${aid}/track/${tid}"]`
-            : `a[href*="/track/${tid}"]`;
-        const trackLink = document.querySelector(linkSelector);
-        const row = trackLink ? trackLink.closest('[class*="CommonTrack_root"], [class*="TrackPlaylist_track"], .d-track') : null;
-        const rowPlayBtn = row ? row.querySelector('button[aria-label*="Слушать"], button[aria-label*="Воспроизведение"], button[aria-label*="Play"], button[title*="Слушать"], button[title*="Play"]') : null;
-
-        if (rowPlayBtn) {
-            rowPlayBtn.click();
-            toggledPlayback = true;
-        } else {
-            const globalPlayBtn = document.querySelector('button[aria-label*="Пауза"], button[aria-label*="Воспроизведение"], button[aria-label*="Play"], button[title*="Воспроизведение"]');
-            if (globalPlayBtn) {
-                globalPlayBtn.click();
-                toggledPlayback = true;
-            }
-        }
-
-        for (let i = 0; i < 5; i++) {
-            await new Promise((r) => setTimeout(r, 600));
-            const signedUrl = findSignedGetFileInfoUrl(tid);
-            if (signedUrl) return true;
-        }
-    } catch (_) {
-        return false;
-    } finally {
-        if (toggledPlayback) {
-            try {
-                const pauseBtn = document.querySelector('button[aria-label*="Пауза"], button[aria-label*="Пауз"], button[title*="Пауза"]');
-                if (pauseBtn) pauseBtn.click();
-            } catch (_) {}
-        }
-    }
-
-    return false;
+/** Совпадает ли вариант с настройкой качества ('best'|'mp3'|'small'). */
+function infoMeetsPreference(info, preference) {
+    if (!info) return false;
+    const codec = String(info.codec || '').toLowerCase();
+    if (preference === 'mp3') return codec.includes('mp3');
+    if (preference === 'small') return codec.includes('aac');
+    return codec.includes('flac'); // 'best' по умолчанию
 }
 
 /* ==========================================================================
@@ -909,19 +818,9 @@ async function downloadTrackWithMetadata(trackId, albumId, fallbackTitle, btnEle
         const attempts = Array.isArray(downloadResult && downloadResult.attempts) ? downloadResult.attempts : [];
         ymDebugLog('resolve result:', JSON.stringify(downloadInfo), '| attempts:', JSON.stringify(attempts.map(a => a.strategy + (a.ok ? ':OK' : ':fail'))));
 
-        // Стремимся к lossless: если резолвился не FLAC — просим плеер запросить
-        // «Превосходное» качество и берём лучший из доступных вариантов.
-        if (!isLosslessInfo(downloadInfo)) {
-            if (toastHandle) {
-                toastHandle.update({ newStatus: 'Запрос максимального качества...', newProgress: 40 });
-            }
-            try {
-                const upgraded = await upgradeQualityViaPlayer(trackId, albumId);
-                if (upgraded && upgraded.url && qualityRank(upgraded) > qualityRank(downloadInfo)) {
-                    downloadInfo = upgraded;
-                }
-            } catch (_) {}
-        }
+        // Качество уже выбрано фоновым воркером по настройке qualityPreference
+        // (FLAC через get-file-info?quality=lossless при «Максимум»). Плеер
+        // для этого не дёргаем: воспроизведение не запускается (v1.6.1).
 
         const qualityLabel = downloadInfo.codec
             ? String(downloadInfo.codec).toUpperCase()
@@ -954,7 +853,7 @@ async function downloadTrackWithMetadata(trackId, albumId, fallbackTitle, btnEle
 
         ymDebugLog('dl: bytes=' + audioBuffer.byteLength + ' decoded=' + decodedSec + ' dur=' + durationMs + ' codec=' + downloadInfo.codec + ' size=' + downloadInfo.size + ' transport=' + downloadInfo.transport);
         if (isLikelyPreviewByDuration(decodedSec, durationMs)) {
-            throw new Error('Получен только превью-фрагмент (~30с). Попробуйте нажать Play и скачать снова.');
+            throw new Error('Получен только превью-фрагмент (~30с). Проверьте, что вы залогинены на music.yandex.ru и у аккаунта есть Плюс, и попробуйте снова.');
         }
 
         // Тегирование для всех контейнеров: MP3 → ID3v2, M4A → ilst, FLAC → Vorbis

@@ -106,6 +106,20 @@
 
       <div class="sel-row">
         <span class="sw-text">
+          <span class="sw-name">Качество</span>
+          <span class="sw-hint" id="qualityHint">FLAC, если доступен, иначе MP3 320</span>
+        </span>
+      </div>
+      <div class="sel-wrap">
+        <select id="settingQualityPreference" aria-label="Качество скачивания">
+          <option value="best">Максимум — FLAC → MP3 320</option>
+          <option value="mp3">MP3 320 (компактнее FLAC)</option>
+          <option value="small">Компактно — AAC</option>
+        </select>
+      </div>
+
+      <div class="sel-row">
+        <span class="sw-text">
           <span class="sw-name">Имя файла</span>
           <span class="sw-hint" id="nameHint">шаблон сохранения</span>
         </span>
@@ -134,7 +148,7 @@
 
     <!-- Подвал -->
     <footer class="deck-foot">
-      <span class="foot-ver">v1.5.0</span>
+      <span class="foot-ver" id="footVer">v1.6.1</span>
       <a href="https://github.com/wwewtech/yandex-music-ext" target="_blank" rel="noopener" class="foot-link">репозиторий</a>
       <a href="https://github.com/wwewtech/yandex-music-ext/issues" target="_blank" rel="noopener" class="foot-link">сообщить о баге</a>
     </footer>

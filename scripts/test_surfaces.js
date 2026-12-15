@@ -13,10 +13,15 @@
  *   - главная: кнопка в баре «Моей волны» (нужен логин).
  *
  * Запуск:
- *   1) Edge/Chromium с загруженным распакованным расширением и отладкой:
+ *   1) Edge/Chromium/Chrome for Testing с загруженным распакованным расширением
+ *      и отладкой:
  *        msedge --user-data-dir=<profile> --load-extension=<repo> \
- *               --disable-extensions-except=<repo> --remote-debugging-port=9223 \
- *               https://music.yandex.ru/
+ *               --remote-debugging-port=9223 https://music.yandex.ru/
+ *      ВАЖНО: обычный Google Chrome 142+ флаг --load-extension не поддерживает
+ *      (расширение молча не загружается) — для локального прогона нужен Edge,
+ *      Chromium или Chrome for Testing; в CI используется Chrome for Testing.
+ *      --disable-extensions-except принимает ID расширений, а не путь, —
+ *      с путём он отключает все расширения, включая наше, поэтому не нужен.
  *   2) node scripts/test_surfaces.js
  *
  * Переменные окружения:
