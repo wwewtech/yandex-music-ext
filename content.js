@@ -128,11 +128,85 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     } else if (request.action === 'start_batch_download') {
         openBatchDownloadModal();
         sendResponse({ status: 'modal_opened' });
+    } else if (request.action === 'download_context_track') {
+        // Контекстное меню (background): качаем трек под последним правым
+        // кликом — его метаданные запоминает contextmenu-слушатель ниже.
+        if (lastContextTrackMeta && lastContextTrackMeta.trackId) {
+            downloadTrackWithMetadata(lastContextTrackMeta.trackId, lastContextTrackMeta.albumId, lastContextTrackMeta.title || 'Трек');
+            sendResponse({ status: 'started' });
+        } else {
+            showToast({
+                title: 'Трек не определён',
+                artist: 'Yandex Music Downloader',
+                statusText: 'Кликните правой кнопкой по строке трека и выберите «Скачать трек»',
+                progress: 100,
+                state: 'error',
+                duration: 3500
+            });
+            sendResponse({ status: 'no-track' });
+        }
+    } else if (request.action === 'download_current_player_track') {
+        // Горячая клавиша Alt+Shift+S (background commands): трек из плеера.
+        // Аннотация бара приходит асинхронно (inject.js раз в 700 мс), а кнопка
+        // плеера может появиться раньше неё — поэтому ждём/повторяем, а потом
+        // падаем на URL страницы трека и на свежий перехваченный file-info.
+        (async () => {
+            let info = getCurrentPlayingTrackInfo();
+            for (let i = 0; i < 6 && (!info || !info.trackId); i++) {
+                await new Promise((r) => setTimeout(r, 600));
+                info = getCurrentPlayingTrackInfo();
+            }
+            if (!info || !info.trackId) {
+                const m = location.pathname.match(/\/album\/(\d+)\/track\/(\d+)/);
+                if (m) info = { albumId: m[1], trackId: m[2], title: '' };
+            }
+            if ((!info || !info.trackId) && recentFileInfoTracks.length) {
+                const recent = recentFileInfoTracks[0];
+                if (Date.now() - recent.ts < 5 * 60 * 1000) {
+                    info = { trackId: recent.trackId, albumId: '', title: '' };
+                }
+            }
+            if (info && info.trackId) {
+                downloadTrackWithMetadata(info.trackId, info.albumId, info.title || 'Трек');
+                sendResponse({ status: 'started' });
+            } else {
+                showToast({
+                    title: 'В плеере нет трека',
+                    artist: 'Yandex Music Downloader',
+                    statusText: 'Включите трек в плеере или откройте страницу трека',
+                    progress: 100,
+                    state: 'error',
+                    duration: 3500
+                });
+                sendResponse({ status: 'no-track' });
+            }
+        })();
+        return true;
     } else if (request.action === 'settings_updated') {
         appSettings = { ...appSettings, ...request.settings };
         sendResponse({ status: 'ok' });
     }
 });
+
+// Правый клик по строке/карточке трека: запоминаем метаданные для пункта
+// контекстного меню «Скачать трек» (сам клик меню приходит из background).
+let lastContextTrackMeta = null;
+document.addEventListener('contextmenu', (e) => {
+    try {
+        const row = e.target.closest('[class*="CommonTrack_root"], [class*="TrackPlaylist_track"], .d-track, [class*="HorizontalCardContainer_root"], [class*="EntityCard_root"]');
+        let meta = row ? trackMetaForRow(row) : null;
+        if (!meta) {
+            const link = e.target.closest('a[href*="/album/"][href*="/track/"], a[href*="/track/"]');
+            if (link) {
+                meta = trackMetaFromHref(link.getAttribute('href'));
+                if (meta && !meta.title) meta.title = link.textContent.trim();
+            }
+        }
+        lastContextTrackMeta = meta && meta.trackId ? meta : null;
+    } catch (_) {
+        lastContextTrackMeta = null;
+    }
+}, true);
 
 // SVG Icons
 const ICONS = {
@@ -740,7 +814,10 @@ function formatFilename(title, artists, album, year) {
     return base.replace(/[\\/:*?"<>|]/g, "_").trim();
 }
 
-async function downloadTrackWithMetadata(trackId, albumId, fallbackTitle, btnElement = null) {
+async function downloadTrackWithMetadata(trackId, albumId, fallbackTitle, btnElement = null, opts = {}) {
+    // opts.silent — пакетный режим: без тостов на каждый трек (прогресс
+    // показывает модалка), результат возвращается boolean'ом.
+    const silent = !!(opts && opts.silent);
     let toastHandle = null;
 
     try {
@@ -790,7 +867,7 @@ async function downloadTrackWithMetadata(trackId, albumId, fallbackTitle, btnEle
         const fileName = formatFilename(title, artists, album, year);
 
         // Toast: Start
-        toastHandle = showToast({
+        toastHandle = silent ? null : showToast({
             title,
             artist: artists,
             coverUrl,
@@ -968,6 +1045,7 @@ async function downloadTrackWithMetadata(trackId, albumId, fallbackTitle, btnEle
             }, 2000);
         }
 
+        return true;
     } catch (e) {
         console.error("Ошибка скачивания трека:", e);
         if (toastHandle) {
@@ -988,6 +1066,7 @@ async function downloadTrackWithMetadata(trackId, albumId, fallbackTitle, btnEle
                 btnElement.disabled = false;
             }, 2000);
         }
+        return false;
     }
 }
 
@@ -1770,6 +1849,7 @@ function openBatchDownloadModal() {
                     <div class="ym-batch-bar-fill" id="ymBatchBarFill"></div>
                 </div>
             </div>
+            <div class="ym-batch-failed" id="ymBatchFailed" style="display:none;"></div>
             <div class="ym-batch-footer">
                 <button class="ym-batch-btn ym-batch-btn-cancel" id="ymBatchCancel">Отмена</button>
                 <button class="ym-batch-btn ym-batch-btn-start" id="ymBatchStart">Начать (${trackItems.length} треков)</button>
@@ -1779,45 +1859,120 @@ function openBatchDownloadModal() {
 
     document.body.appendChild(modal);
 
-    const closeModal = () => modal.remove();
-    document.getElementById('ymBatchClose').onclick = closeModal;
-    document.getElementById('ymBatchCancel').onclick = closeModal;
+    const startBtn = document.getElementById('ymBatchStart');
+    const cancelBtn = document.getElementById('ymBatchCancel');
+    const progressBlock = document.getElementById('ymBatchProgressBlock');
+    const statusEl = document.getElementById('ymBatchStatus');
+    const countEl = document.getElementById('ymBatchCount');
+    const barFill = document.getElementById('ymBatchBarFill');
+    const failedEl = document.getElementById('ymBatchFailed');
 
     let isRunning = false;
-    document.getElementById('ymBatchStart').onclick = async () => {
-        if (isRunning) return;
-        isRunning = true;
+    let batchCancelled = false;
 
-        const startBtn = document.getElementById('ymBatchStart');
-        const progressBlock = document.getElementById('ymBatchProgressBlock');
-        const statusEl = document.getElementById('ymBatchStatus');
-        const countEl = document.getElementById('ymBatchCount');
-        const barFill = document.getElementById('ymBatchBarFill');
+    const closeModal = () => {
+        batchCancelled = true;
+        modal.remove();
+    };
+    document.getElementById('ymBatchClose').onclick = closeModal;
+    cancelBtn.onclick = () => {
+        if (isRunning) {
+            // «Стоп»: воркеры докачивают текущее и останавливаются, модалка
+            // показывает итог — закрытие только после завершения прогона.
+            batchCancelled = true;
+            cancelBtn.disabled = true;
+            cancelBtn.textContent = 'Останавливаем…';
+            statusEl.textContent = 'Останавливаем после текущих треков…';
+        } else {
+            closeModal();
+        }
+    };
+
+    // Пул воркеров (v1.7.0): 3 трека параллельно вместо строго последовательной
+    // очереди с паузой 1.2 c. Скачивание идёт тихо (silent) — прогресс ведёт
+    // модалка; упавшие собираются в список с кнопкой повтора.
+    const CONCURRENCY = 3;
+
+    const runBatch = async (items) => {
+        if (isRunning || !items.length) return;
+        isRunning = true;
+        batchCancelled = false;
+
+        const total = items.length;
+        const queue = [...items];
+        const failedItems = [];
+        let doneCount = 0;
+        let okCount = 0;
 
         startBtn.style.display = 'none';
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = 'Стоп';
         progressBlock.style.display = 'flex';
+        failedEl.style.display = 'none';
+        failedEl.textContent = '';
 
-        for (let i = 0; i < trackItems.length; i++) {
-            if (!document.getElementById('ym-ext-batch-modal')) break; // Closed
+        const renderProgress = (currentTitle) => {
+            if (!document.getElementById('ym-ext-batch-modal')) return;
+            if (currentTitle && !batchCancelled) statusEl.textContent = `Загрузка: ${currentTitle}`;
+            countEl.textContent = `${doneCount} / ${total}` + (okCount ? ` • готово ${okCount}` : '');
+            barFill.style.width = `${total ? Math.round((doneCount / total) * 100) : 0}%`;
+        };
+        renderProgress(null);
 
-            const item = trackItems[i];
-            statusEl.textContent = `Загрузка: ${item.title}`;
-            countEl.textContent = `${i + 1} / ${trackItems.length}`;
-            barFill.style.width = `${Math.round(((i + 1) / trackItems.length) * 100)}%`;
-
-            try {
-                await downloadTrackWithMetadata(item.trackId, item.albumId, item.title);
-            } catch (err) {
-                console.warn(`Ошибка скачивания [${item.title}]:`, err);
+        const worker = async () => {
+            while (queue.length && !batchCancelled) {
+                if (!document.getElementById('ym-ext-batch-modal')) return;
+                const item = queue.shift();
+                renderProgress(item.title);
+                let success = false;
+                try {
+                    success = await downloadTrackWithMetadata(item.trackId, item.albumId, item.title, null, { silent: true });
+                } catch (err) {
+                    console.warn(`Ошибка скачивания [${item.title}]:`, err);
+                }
+                doneCount++;
+                if (success) okCount++; else failedItems.push(item);
+                renderProgress(null);
+                // Короткая передышка между треками одного воркера против rate limit.
+                await new Promise(r => setTimeout(r, 300));
             }
+        };
 
-            // Graceful delay (1.2s) between tracks to prevent rate limiting
-            await new Promise(r => setTimeout(r, 1200));
+        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, total) }, () => worker()));
+        isRunning = false;
+
+        if (!document.getElementById('ym-ext-batch-modal')) return;
+
+        if (failedItems.length) {
+            const names = failedItems.slice(0, 5).map((i) => i.title).join(', ');
+            const extra = failedItems.length > 5 ? ` и ещё ${failedItems.length - 5}` : '';
+            failedEl.textContent = `Не удалось: ${names}${extra}`;
+            failedEl.style.display = 'block';
         }
 
-        statusEl.textContent = "Все треки успешно загружены!";
-        setTimeout(closeModal, 2000);
+        if (batchCancelled) {
+            statusEl.textContent = `Остановлено: готово ${okCount} из ${total}` + (failedItems.length ? `, упало ${failedItems.length}` : '');
+        } else if (failedItems.length) {
+            statusEl.textContent = `Готово: ${okCount} из ${total}, не удалось: ${failedItems.length}`;
+        } else {
+            statusEl.textContent = 'Все треки успешно загружены!';
+        }
+        countEl.textContent = `${doneCount} / ${total}`;
+        barFill.style.width = `${total ? Math.round((doneCount / total) * 100) : 0}%`;
+
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = 'Закрыть';
+
+        if (failedItems.length && !batchCancelled) {
+            startBtn.textContent = `Повторить упавшие (${failedItems.length})`;
+            startBtn.style.display = '';
+            startBtn.onclick = () => runBatch(failedItems);
+        } else if (!failedItems.length && !batchCancelled) {
+            setTimeout(closeModal, 2000);
+        }
     };
+
+    startBtn.onclick = () => runBatch(trackItems);
 }
 
 // SPA Routing Observer

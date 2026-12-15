@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Yandex Music Downloader",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "description": "Скачивание треков с Яндекс Музыки в максимальном качестве (FLAC/MP3/AAC) с тегами и обложками. Проверка обновлений через GitHub.",
   "permissions": [
     "downloads",
@@ -9,8 +9,18 @@
     "activeTab",
     "offscreen",
     "alarms",
-    "cookies"
+    "cookies",
+    "contextMenus"
   ],
+  "commands": {
+    "download-current-track": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "Alt+Shift+S"
+      },
+      "description": "Скачать текущий трек из плеера"
+    }
+  },
   "host_permissions": [
     "*://*.yandex.ru/*",
     "*://*.yandex.net/*",

@@ -117,5 +117,25 @@ function pickBestStream(items, preference = 'best') {
     }
     console.log('[OK] background.js: quality preference + session lossless strategies present');
 
+    // --- 5. v1.7.0: контекстное меню, горячая клавиша, ретраи -------------
+    for (const required of ['ym-download-track', 'download-current-track', 'download_context_track', 'download_current_player_track']) {
+        if (!bgSrc.includes(required) && !contentSrc.includes(required)) {
+            console.error(`[FAIL] neither background.js nor content.js contains ${required}`);
+            process.exit(1);
+        }
+    }
+    console.log('[OK] context menu + Alt+Shift+S wiring present');
+
+    const manifest = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
+    if (!manifest.commands || !manifest.commands['download-current-track']) {
+        console.error('[FAIL] manifest.commands.download-current-track missing');
+        process.exit(1);
+    }
+    if (!manifest.permissions.includes('contextMenus')) {
+        console.error('[FAIL] manifest.permissions.contextMenus missing');
+        process.exit(1);
+    }
+    console.log('[OK] manifest: Alt+Shift+S command + contextMenus permission declared');
+
     console.log('ALL CHECKS DONE');
 })().catch(e => { console.error('FAIL:', e); process.exit(1); });

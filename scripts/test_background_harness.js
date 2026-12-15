@@ -197,6 +197,23 @@ function assert(cond, msg) {
     assert(tokenCall && /Session_id=fake-session/.test(String(tokenCall.init.headers.Cookie)),
         'cookie сессии отправлена в oauth');
 
+    // ---- test 4c: fetch_track_bytes ретраит обрывы сети с backoff (v1.7.0) -
+    let audioCalls = 0;
+    const audioBytes = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5, 6]);
+    sandbox.fetch = (url) => {
+        if (String(url).includes('example.invalid/audio')) {
+            audioCalls++;
+            if (audioCalls < 3) return Promise.reject(new Error('net down'));
+            return Promise.resolve(new Response(audioBytes, { status: 200 }));
+        }
+        return realFetch(url);
+    };
+    const fetchResp = await send({ action: 'fetch_track_bytes', url: 'https://example.invalid/audio.mp3', key: null, expectedSize: 0, codec: 'mp3' });
+    assert(!fetchResp.error, `fetch_track_bytes succeeded after retries (${fetchResp.error || ''})`);
+    assert(audioCalls === 3, `fetch retried until success (${audioCalls} calls)`);
+    assert(fetchResp.container === 'mp3', 'fetch_track_bytes reports mp3 container');
+    sandbox.fetch = realFetch;
+
     // ---- test 5: download_bytes -> offscreen makes blob URL, SW downloads --
     let makeBlobMsg = null;
     let downloadCallOpts = null;

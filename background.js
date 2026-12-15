@@ -38,6 +38,22 @@ chrome.runtime.onInstalled.addListener((details) => {
             chrome.alarms.create('ymUpdateCheck', { periodInMinutes: 240 });
         });
     } catch (_) {}
+
+    // Контекстное меню на страницах Яндекс Музыки (v1.7.0): правый клик по
+    // строке трека → «Скачать трек». Метаданные строки контент-скрипт
+    // запоминает сам по событию contextmenu.
+    if (chrome.contextMenus) {
+        try {
+            chrome.contextMenus.removeAll(() => {
+                chrome.contextMenus.create({
+                    id: 'ym-download-track',
+                    title: 'Скачать трек',
+                    contexts: ['all'],
+                    documentUrlPatterns: ['*://music.yandex.ru/*']
+                });
+            });
+        } catch (_) {}
+    }
 });
 
 function bytesToBase64(bytes) {
@@ -648,18 +664,31 @@ async function resolveViaSignedUrl(signedUrl) {
 }
 
 async function fetchAudioBytes(url, key, expectedSize) {
-    const res = await fetch(url, { credentials: 'omit' });
-    if (!res.ok) throw new Error(`Загрузка аудио: HTTP ${res.status}`);
+    // Ретраи с backoff (v1.7.0): обрыв посреди загрузки или 5xx от CDN —
+    // не повод хоронить всё скачивание, повторяем до 3 раз (0.6 c, 1.2 c).
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            const res = await fetch(url, { credentials: 'omit' });
+            if (!res.ok) throw new Error(`Загрузка аудио: HTTP ${res.status}`);
 
-    let bytes = new Uint8Array(await res.arrayBuffer());
-    if (key) {
-        bytes = await decryptEncraw(bytes, key);
-    }
+            let bytes = new Uint8Array(await res.arrayBuffer());
+            if (key) {
+                bytes = await decryptEncraw(bytes, key);
+            }
 
-    if (expectedSize > 0 && bytes.length < expectedSize * 0.5) {
-        throw new Error(`Файл слишком короткий (${bytes.length} байт, ожидалось ~${expectedSize})`);
+            if (expectedSize > 0 && bytes.length < expectedSize * 0.5) {
+                throw new Error(`Файл слишком короткий (${bytes.length} байт, ожидалось ~${expectedSize})`);
+            }
+            return bytes;
+        } catch (err) {
+            lastError = err;
+            if (attempt < 2) {
+                await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+            }
+        }
     }
-    return bytes;
+    throw lastError || new Error('Загрузка аудио не удалась');
 }
 
 async function downloadProcessedAudio(opts) {
@@ -921,6 +950,25 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return true;
     }
 });
+
+/* ---- Контекстное меню и горячая клавиша (v1.7.0) ------------------------ */
+if (chrome.contextMenus && chrome.contextMenus.onClicked) {
+    chrome.contextMenus.onClicked.addListener((info, tab) => {
+        if (!info || info.menuItemId !== 'ym-download-track' || !tab || !tab.id) return;
+        chrome.tabs.sendMessage(tab.id, { action: 'download_context_track' }).catch(() => {});
+    });
+}
+
+if (chrome.commands && chrome.commands.onCommand) {
+    chrome.commands.onCommand.addListener(async (command) => {
+        if (command !== 'download-current-track') return;
+        try {
+            const tabs = await chrome.tabs.query({ url: '*://music.yandex.ru/*', active: true });
+            const target = (tabs && tabs.find((t) => t.active)) || (tabs && tabs[0]);
+            if (target) await chrome.tabs.sendMessage(target.id, { action: 'download_current_player_track' });
+        } catch (_) {}
+    });
+}
 
 chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm && alarm.name === 'ymUpdateCheck') {

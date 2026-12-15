@@ -478,6 +478,13 @@ button.ym-ext-vibe-btn.ym-error {
   transition: width 200ms ease !important;
 }
 
+.ym-batch-failed {
+  font-size: 12px !important;
+  color: #fca5a5 !important;
+  line-height: 1.45 !important;
+  word-break: break-word !important;
+}
+
 .ym-batch-footer {
   display: flex !important;
   justify-content: flex-end !important;
